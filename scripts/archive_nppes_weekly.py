@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Archive the newest weekly NPPES dissemination file into data/ (SHA-86).
+"""Archive every weekly NPPES dissemination file listed on the CMS index (SHA-86).
 
 The CMS index (https://download.cms.gov/nppes/NPI_Files.html — case-sensitive)
-lists only the NEWEST weekly file. Once it rotates off, multi-week backfills
-are impossible, so each weekly zip must be archived as it is released.
+lists the most recent weekly files (typically 2-3 at a time, but the count is
+not guaranteed). Once a weekly zip rotates off the index it is gone for good,
+so each one must be archived while it is still listed.
 
-Idempotent: if the current weekly zip already exists in data/, it is skipped.
-Exits 0 with "already archived" or "archived" status; non-zero on failure.
+The script downloads EVERY NPPES_Data_Dissemination_<MMDDYY>_<MMDDYY>_Weekly_V2.zip
+the index lists that is not already in data/, sorted by the date in the
+filename (no reliance on HTML order). Idempotent: existing files are skipped.
+Exits 0 if everything listed is archived (or skipped); non-zero on failure.
 
 Usage:
     python scripts/archive_nppes_weekly.py [--data-dir data/]
@@ -20,18 +23,27 @@ from pathlib import Path
 import requests
 
 INDEX_URL = "https://download.cms.gov/nppes/NPI_Files.html"
-WEEKLY_RE = re.compile(r"NPPES_Data_Dissemination_\d{6}_\d{6}_Weekly_V2\.zip")
+BASE_URL = "https://download.cms.gov/nppes/"
+WEEKLY_RE = re.compile(r"NPPES_Data_Dissemination_(\d{6})_(\d{6})_Weekly_V2\.zip")
 
 
-def find_current_weekly(index_html: str) -> str | None:
-    """Return the newest weekly zip filename listed on the CMS index."""
-    matches = WEEKLY_RE.findall(index_html)
-    return matches[-1] if matches else None
+def find_weekly_files(index_html: str) -> list[str]:
+    """Return all distinct weekly zip filenames listed on the CMS index,
+    sorted by the coverage-end date in the filename (not HTML order)."""
+    seen: dict[str, str] = {}  # filename -> sort key
+    for m in WEEKLY_RE.finditer(index_html):
+        name = m.group(0)
+        seen.setdefault(name, m.group(2) + m.group(1))
+    return [name for name, _ in sorted(seen.items(), key=lambda kv: kv[1])]
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Archive the newest weekly NPPES zip")
-    parser.add_argument("--data-dir", default="data", help="directory to store zips (default: data/)")
+    parser = argparse.ArgumentParser(
+        description="Archive every weekly NPPES zip listed on the CMS index"
+    )
+    parser.add_argument(
+        "--data-dir", default="data", help="directory to store zips (default: data/)"
+    )
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
@@ -41,28 +53,37 @@ def main() -> int:
     resp = requests.get(INDEX_URL, timeout=60)
     resp.raise_for_status()
 
-    weekly = find_current_weekly(resp.text)
-    if not weekly:
-        print("ERROR: no weekly NPPES file found on the CMS index", file=sys.stderr)
+    weeklies = find_weekly_files(resp.text)
+    if not weeklies:
+        print("ERROR: no weekly NPPES files found on the CMS index", file=sys.stderr)
         return 1
+    print(f"Index lists {len(weeklies)} weekly file(s): {', '.join(weeklies)}")
 
-    dest = data_dir / weekly
-    if dest.exists():
-        print(f"SKIP: {dest} already archived ({dest.stat().st_size:,} bytes)")
-        return 0
+    failed = False
+    for weekly in weeklies:
+        dest = data_dir / weekly
+        if dest.exists():
+            print(f"SKIP: {dest} already archived ({dest.stat().st_size:,} bytes)")
+            continue
 
-    url = f"https://download.cms.gov/nppes/{weekly}"
-    print(f"Downloading {url} -> {dest}")
-    with requests.get(url, stream=True, timeout=300) as dl:
-        dl.raise_for_status()
-        tmp = dest.with_suffix(".zip.part")
-        with open(tmp, "wb") as fh:
-            for chunk in dl.iter_content(chunk_size=1 << 20):
-                fh.write(chunk)
-        tmp.rename(dest)
+        url = BASE_URL + weekly
+        print(f"Downloading {url} -> {dest}")
+        try:
+            with requests.get(url, stream=True, timeout=300) as dl:
+                dl.raise_for_status()
+                tmp = dest.with_suffix(".zip.part")
+                with open(tmp, "wb") as fh:
+                    for chunk in dl.iter_content(chunk_size=1 << 20):
+                        fh.write(chunk)
+                tmp.rename(dest)
+        except requests.RequestException as exc:
+            print(f"ERROR: failed to download {weekly}: {exc}", file=sys.stderr)
+            failed = True
+            continue
 
-    print(f"ARCHIVED: {dest} ({dest.stat().st_size:,} bytes)")
-    return 0
+        print(f"ARCHIVED: {dest} ({dest.stat().st_size:,} bytes)")
+
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
